@@ -119,7 +119,7 @@ def get_company_officers(company_number, api_key, max_results=20):
 # Network building
 # ---------------------------------------------------------------------------
 
-def build_network(search_name, api_key):
+def build_network(search_name, api_key, max_results=5):
     """
     Build a two-level network graph:
 
@@ -137,7 +137,7 @@ def build_network(search_name, api_key):
 
     # ---- Level 0: Search for the person ----
     print(f"Searching for officers matching '{search_name}' …")
-    officers = search_officers(search_name, api_key)
+    officers = search_officers(search_name, api_key, max_results=max_results)
 
     if not officers:
         print("No officers found for that name.")
@@ -145,7 +145,7 @@ def build_network(search_name, api_key):
 
     # Take the top result(s)
     for officer in officers:
-        officer_name = officer.get("title", "Unknown")
+        officer_name = officer.get("title") or officer.get("name", "Unknown")
         officer_id = officer.get("links", {}).get("self", "")
         if not officer_id:
             continue
@@ -331,7 +331,7 @@ def main():
 
     api_key = load_api_key()
 
-    G, node_meta = build_network(args.name, api_key)
+    G, node_meta = build_network(args.name, api_key, max_results=args.results)
 
     if G.number_of_nodes() == 0:
         print("No network data to visualise.")
