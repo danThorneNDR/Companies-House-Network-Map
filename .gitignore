@@ -1,0 +1,27 @@
+# Environment variables
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Output files
+*.html
+
+# Pyvis generated assets
+lib/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
