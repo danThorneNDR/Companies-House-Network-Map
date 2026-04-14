@@ -48,3 +48,7 @@ df = pd.DataFrame(data, columns=["Country", "Capital", "Population", "Area"])
 
 # Print the DataFrame to the console
 print(df)
+
+# Save the DataFrame to a CSV file for further analysis
+df.to_csv("countries.csv", index=False)
+print("\nData saved to countries.csv")
