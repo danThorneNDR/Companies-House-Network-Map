@@ -4,7 +4,7 @@ A Python script that uses the [Companies House API](https://developer.company-in
 
 ## How It Works
 
-1. You provide a person's name as input.
+1. You provide a person's name, an officer ID, or an officer URL as input.
 2. The script searches the Companies House officer database for matching names.
 3. For each match it retrieves the companies they are appointed to.
 4. For each company it retrieves the other officers.
@@ -51,27 +51,45 @@ cp .env.example .env
 ## Usage
 
 ```bash
-python companies_house_network.py "John Smith"
+python companies_house_network.py John Smith
 ```
 
 ### Options
 
 | Flag            | Description                                  | Default         |
 |-----------------|----------------------------------------------|-----------------|
+| `--officer-id`  | Search directly from an officer ID or URL    | Not set         |
+| `-i`, `--interactive` | Prompt for input in guided mode       | `False`         |
 | `-o`, `--output`| Output HTML file path                        | `network.html`  |
 | `-r`, `--results`| Max number of initial search results to use | `5`             |
+| `--csv`         | Optional CSV edge-list output file           | Not set         |
 
 ### Examples
 
 ```bash
 # Basic search
-python companies_house_network.py "Jane Doe"
+python companies_house_network.py Jane Doe
+
+# Search by officer ID
+python companies_house_network.py DpBAo5ebPjnVNnAy1li4iCqVRK0
+
+# Search by full officer URL
+python companies_house_network.py https://find-and-update.company-information.service.gov.uk/officers/DpBAo5ebPjnVNnAy1li4iCqVRK0/appointments
+
+# Force officer mode explicitly
+python companies_house_network.py --officer-id DpBAo5ebPjnVNnAy1li4iCqVRK0
+
+# Guided mode
+python companies_house_network.py --interactive
 
 # Save to a custom file
-python companies_house_network.py "Jane Doe" -o jane_network.html
+python companies_house_network.py Jane Doe -o jane_network.html
+
+# Also export relationships to CSV
+python companies_house_network.py Jane Doe --csv jane_network.csv
 
 # Limit to top 3 search results
-python companies_house_network.py "Jane Doe" -r 3
+python companies_house_network.py Jane Doe -r 3
 ```
 
 ## Output

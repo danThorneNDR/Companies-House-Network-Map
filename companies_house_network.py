@@ -9,7 +9,9 @@ map showing:
   - Companies those officers are associated with
 
 Usage:
-    python companies_house_network.py "John Smith"
+    python companies_house_network.py John Smith
+    python companies_house_network.py DpBAo5ebPjnVNnAy1li4iCqVRK0
+    python companies_house_network.py https://find-and-update.company-information.service.gov.uk/officers/DpBAo5ebPjnVNnAy1li4iCqVRK0/appointments
 
 The API key must be provided via the COMPANIES_HOUSE_API_KEY environment
 variable or in a .env file in the same directory.
@@ -20,6 +22,8 @@ variable or in a .env file in the same directory.
 import os
 import sys
 import time
+import re
+import csv
 import argparse
 import requests
 from requests.auth import HTTPBasicAuth
@@ -37,11 +41,16 @@ API_BASE_URL = "https://api.company-information.service.gov.uk"
 REQUEST_DELAY = 0.5  # seconds between requests
 
 
+def _normalise_api_key(value):
+    """Strip whitespace and optional wrapping quotes from API keys."""
+    return value.strip().strip('"').strip("'")
+
+
 def load_api_key():
     """Load the API key from environment or a .env file."""
     key = os.environ.get("COMPANIES_HOUSE_API_KEY")
     if key:
-        return key
+        return _normalise_api_key(key)
 
     # Try loading from a .env file in the script directory
     env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -52,12 +61,39 @@ def load_api_key():
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
                     if k.strip() == "COMPANIES_HOUSE_API_KEY":
-                        return v.strip()
+                        return _normalise_api_key(v)
 
     print("Error: COMPANIES_HOUSE_API_KEY not set.")
     print("Set it as an environment variable or create a .env file.")
     print("See .env.example for the expected format.")
     sys.exit(1)
+
+
+def extract_officer_id(value):
+    """Extract an officer ID from raw ID input, API path, or website URL."""
+    if not value:
+        return ""
+    cleaned = value.strip()
+    if "/officers/" in cleaned:
+        cleaned = cleaned.split("/officers/", 1)[1]
+    elif cleaned.startswith("officers/"):
+        cleaned = cleaned[len("officers/"):]
+    cleaned = cleaned.split("?", 1)[0].split("#", 1)[0].strip("/")
+    if "/" in cleaned:
+        cleaned = cleaned.split("/", 1)[0]
+    return cleaned
+
+
+def looks_like_officer_input(value):
+    """Heuristically detect officer-id style input."""
+    if not value:
+        return False
+    candidate = value.strip()
+    if "/officers/" in candidate or candidate.startswith("officers/"):
+        return True
+    if " " in candidate:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{20,}", candidate))
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +281,111 @@ def build_network(search_name, api_key, max_results=5):
     return G, node_meta
 
 
+def build_network_from_officer_id(officer_id, api_key, max_results=20):
+    """
+    Build the same network starting from a known officer ID.
+
+    Returns a networkx.Graph and a dict of node metadata.
+    """
+    G = nx.Graph()
+    node_meta = {}
+    seen_officers = set()
+    seen_companies = set()
+
+    cleaned_id = extract_officer_id(officer_id)
+    if not cleaned_id:
+        print("No valid officer ID supplied.")
+        return G, node_meta
+
+    print(f"Building network for officer ID '{cleaned_id}' …")
+    appointments = get_officer_appointments(cleaned_id, api_key, max_results=max_results)
+    if not appointments:
+        print("No appointments found for that officer ID.")
+        return G, node_meta
+
+    officer_name = appointments[0].get("name", f"Officer {cleaned_id}")
+    officer_key = f"officer:/officers/{cleaned_id}"
+    seen_officers.add(officer_key)
+    G.add_node(officer_key)
+    node_meta[officer_key] = {
+        "label": officer_name,
+        "type": "person_primary",
+    }
+    print(f"  Found officer: {officer_name}")
+
+    for appt in appointments:
+        company = appt.get("appointed_to", {})
+        company_number = company.get("company_number", "")
+        company_name = company.get("company_name", appt.get("name", "Unknown"))
+        officer_role = appt.get("officer_role", "")
+        if not company_number:
+            continue
+
+        company_key = f"company:{company_number}"
+        if company_key not in seen_companies:
+            seen_companies.add(company_key)
+            G.add_node(company_key)
+            node_meta[company_key] = {
+                "label": company_name,
+                "type": "company",
+                "company_number": company_number,
+            }
+            print(f"    Company: {company_name} ({company_number})")
+
+        G.add_edge(officer_key, company_key, role=officer_role)
+
+        co_officers = get_company_officers(company_number, api_key)
+        for co in co_officers:
+            co_name = co.get("name", "Unknown")
+            co_link = co.get("links", {}).get("officer", {}).get("appointments", "")
+            co_role = co.get("officer_role", "")
+            co_id = ""
+            if "/officers/" in co_link:
+                parts = co_link.split("/officers/")
+                if len(parts) > 1:
+                    co_id = parts[1].split("/")[0]
+            if not co_id:
+                continue
+
+            co_officer_key = f"officer:/officers/{co_id}"
+            if co_officer_key not in seen_officers:
+                seen_officers.add(co_officer_key)
+                G.add_node(co_officer_key)
+                node_meta[co_officer_key] = {
+                    "label": co_name,
+                    "type": "person_secondary",
+                }
+                print(f"      Officer: {co_name}")
+
+                co_appointments = get_officer_appointments(co_id, api_key)
+                for co_appt in co_appointments:
+                    co_company = co_appt.get("appointed_to", {})
+                    co_company_number = co_company.get("company_number", "")
+                    co_company_name = co_company.get("company_name",
+                                                     co_appt.get("name", "Unknown"))
+                    co_appt_role = co_appt.get("officer_role", "")
+                    if not co_company_number:
+                        continue
+
+                    co_company_key = f"company:{co_company_number}"
+                    if co_company_key not in seen_companies:
+                        seen_companies.add(co_company_key)
+                        G.add_node(co_company_key)
+                        node_meta[co_company_key] = {
+                            "label": co_company_name,
+                            "type": "company",
+                            "company_number": co_company_number,
+                        }
+                        print(f"        Company: {co_company_name} ({co_company_number})")
+
+                    G.add_edge(co_officer_key, co_company_key, role=co_appt_role)
+
+            if G.has_node(co_officer_key):
+                G.add_edge(co_officer_key, company_key, role=co_role)
+
+    return G, node_meta
+
+
 # ---------------------------------------------------------------------------
 # Visualisation
 # ---------------------------------------------------------------------------
@@ -304,17 +445,56 @@ def visualise(G, node_meta, output_file="network.html"):
     print(f"  Nodes: {G.number_of_nodes()}  Edges: {G.number_of_edges()}")
 
 
+def export_edges_csv(G, node_meta, output_file):
+    """Export graph edges to CSV for easy downstream analysis."""
+    with open(output_file, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow([
+            "source_id",
+            "source_label",
+            "source_type",
+            "target_id",
+            "target_label",
+            "target_type",
+            "role",
+        ])
+        for source, target, data in G.edges(data=True):
+            source_meta = node_meta.get(source, {})
+            target_meta = node_meta.get(target, {})
+            writer.writerow([
+                source,
+                source_meta.get("label", source),
+                source_meta.get("type", ""),
+                target,
+                target_meta.get("label", target),
+                target_meta.get("type", ""),
+                data.get("role", ""),
+            ])
+
+    print(f"CSV edge list saved to {output_file}")
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Build a Companies House network map for a person."
+        description="Build a Companies House network map from a name or officer ID."
     )
     parser.add_argument(
-        "name",
-        help="Full name of the person to search for (e.g. 'John Smith')",
+        "query",
+        nargs="*",
+        help="Person name, officer ID, or full officer URL.",
+    )
+    parser.add_argument(
+        "--officer-id",
+        help="Explicit officer ID (or officer URL) to search from.",
+    )
+    parser.add_argument(
+        "-i", "--interactive",
+        action="store_true",
+        help="Prompt for input in guided mode.",
     )
     parser.add_argument(
         "-o", "--output",
@@ -327,17 +507,41 @@ def main():
         default=5,
         help="Max initial search results to process (default: 5)",
     )
+    parser.add_argument(
+        "--csv",
+        help="Optional CSV output file path for edge list export.",
+    )
     args = parser.parse_args()
 
     api_key = load_api_key()
 
-    G, node_meta = build_network(args.name, api_key, max_results=args.results)
+    query = " ".join(args.query).strip()
+
+    if args.interactive or (not query and not args.officer_id):
+        print("Enter a full name, officer ID, or Companies House officer URL:")
+        query = input("> ").strip()
+
+    if not query and not args.officer_id:
+        print("No input provided. Nothing to do.")
+        sys.exit(1)
+
+    officer_input = args.officer_id or ""
+    if officer_input:
+        officer_id = extract_officer_id(officer_input)
+        G, node_meta = build_network_from_officer_id(officer_id, api_key, max_results=20)
+    elif looks_like_officer_input(query):
+        officer_id = extract_officer_id(query)
+        G, node_meta = build_network_from_officer_id(officer_id, api_key, max_results=20)
+    else:
+        G, node_meta = build_network(query, api_key, max_results=args.results)
 
     if G.number_of_nodes() == 0:
         print("No network data to visualise.")
         sys.exit(0)
 
     visualise(G, node_meta, output_file=args.output)
+    if args.csv:
+        export_edges_csv(G, node_meta, args.csv)
 
 
 if __name__ == "__main__":
