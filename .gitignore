@@ -16,6 +16,7 @@ env/
 
 # Output files
 *.html
+network*.csv
 
 # Pyvis generated assets
 lib/

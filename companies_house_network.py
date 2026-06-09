@@ -25,6 +25,7 @@ import time
 import re
 import csv
 import argparse
+from itertools import combinations
 import requests
 from requests.auth import HTTPBasicAuth
 import networkx as nx
@@ -151,13 +152,290 @@ def get_company_officers(company_number, api_key, max_results=20):
     return []
 
 
+def _extract_officer_id_from_link(link):
+    """Extract officer ID from appointment/self links where present."""
+    if not link:
+        return ""
+    return extract_officer_id(link)
+
+
+def _officer_key(officer_id):
+    """Normalised node key for officer nodes."""
+    return f"officer:{officer_id}"
+
+
+def _company_key(company_number):
+    """Normalised node key for company nodes."""
+    return f"company:{company_number}"
+
+
+def _upsert_node(G, node_meta, node_id, label, node_type, level, **extra):
+    """Insert a node if missing, otherwise keep the strongest type and lowest level."""
+    type_priority = {
+        "person_primary": 5,
+        "person_secondary": 4,
+        "person_tertiary": 3,
+        "company_primary": 5,
+        "company_secondary": 4,
+        "company_tertiary": 3,
+    }
+
+    if not G.has_node(node_id):
+        G.add_node(node_id)
+        node_meta[node_id] = {
+            "label": label,
+            "type": node_type,
+            "level": level,
+        }
+        node_meta[node_id].update(extra)
+        return True
+
+    existing = node_meta.get(node_id, {})
+    existing_type = existing.get("type", "")
+    if type_priority.get(node_type, 0) > type_priority.get(existing_type, 0):
+        existing["type"] = node_type
+    existing["level"] = min(level, existing.get("level", level))
+    if existing.get("label", "") in ("", "Unknown") and label:
+        existing["label"] = label
+    for key, value in extra.items():
+        if key not in existing or existing[key] in ("", None):
+            existing[key] = value
+    node_meta[node_id] = existing
+    return False
+
+
+def _merge_edge(G, source, target, edge_type, role="", company_number=""):
+    """Merge additional metadata onto an existing edge where needed."""
+    if G.has_edge(source, target):
+        data = G[source][target]
+        edge_types = set(data.get("edge_types", []))
+        edge_types.add(edge_type)
+        data["edge_types"] = sorted(edge_types)
+
+        if role:
+            roles = set(data.get("roles", []))
+            roles.add(role)
+            data["roles"] = sorted(roles)
+
+        if company_number:
+            shared = set(data.get("shared_companies", []))
+            shared.add(company_number)
+            data["shared_companies"] = sorted(shared)
+        return
+
+    edge_data = {"edge_types": [edge_type]}
+    if role:
+        edge_data["roles"] = [role]
+    if company_number:
+        edge_data["shared_companies"] = [company_number]
+    G.add_edge(source, target, **edge_data)
+
+
+def _expand_network_from_seed_officers(seed_officers, api_key):
+    """Build a layered officer-company network from one or more seed officers."""
+    G = nx.Graph()
+    node_meta = {}
+
+    seen_secondary = set()
+    officer_to_companies = {}
+    company_to_officers = {}
+
+    for officer_id, officer_name in seed_officers:
+        if not officer_id:
+            continue
+
+        primary_officer_key = _officer_key(officer_id)
+        _upsert_node(
+            G,
+            node_meta,
+            primary_officer_key,
+            officer_name or f"Officer {officer_id}",
+            "person_primary",
+            level=0,
+        )
+        print(f"  Found officer: {officer_name or officer_id}")
+
+        primary_appointments = get_officer_appointments(officer_id, api_key)
+        for appt in primary_appointments:
+            company = appt.get("appointed_to", {})
+            company_number = company.get("company_number", "")
+            company_name = company.get("company_name", appt.get("name", "Unknown"))
+            officer_role = appt.get("officer_role", "")
+            if not company_number:
+                continue
+
+            primary_company_key = _company_key(company_number)
+            is_new_company = _upsert_node(
+                G,
+                node_meta,
+                primary_company_key,
+                company_name,
+                "company_primary",
+                level=1,
+                company_number=company_number,
+            )
+            if is_new_company:
+                print(f"    Company: {company_name} ({company_number})")
+
+            _merge_edge(
+                G,
+                primary_officer_key,
+                primary_company_key,
+                "appointment_primary",
+                role=officer_role,
+                company_number=company_number,
+            )
+            officer_to_companies.setdefault(primary_officer_key, set()).add(primary_company_key)
+            company_to_officers.setdefault(primary_company_key, set()).add(primary_officer_key)
+
+            co_officers = get_company_officers(company_number, api_key)
+            for co in co_officers:
+                co_name = co.get("name", "Unknown")
+                co_link = co.get("links", {}).get("officer", {}).get("appointments", "")
+                co_role = co.get("officer_role", "")
+                co_id = _extract_officer_id_from_link(co_link)
+                if not co_id:
+                    continue
+
+                secondary_officer_key = _officer_key(co_id)
+                is_new_secondary = _upsert_node(
+                    G,
+                    node_meta,
+                    secondary_officer_key,
+                    co_name,
+                    "person_secondary",
+                    level=2,
+                )
+                if is_new_secondary:
+                    print(f"      Officer: {co_name}")
+
+                _merge_edge(
+                    G,
+                    secondary_officer_key,
+                    primary_company_key,
+                    "appointment_secondary",
+                    role=co_role,
+                    company_number=company_number,
+                )
+                company_to_officers.setdefault(primary_company_key, set()).add(secondary_officer_key)
+                officer_to_companies.setdefault(secondary_officer_key, set()).add(primary_company_key)
+
+                if secondary_officer_key != primary_officer_key:
+                    _merge_edge(
+                        G,
+                        secondary_officer_key,
+                        primary_officer_key,
+                        "co_officer",
+                        company_number=company_number,
+                    )
+
+                if secondary_officer_key in seen_secondary:
+                    continue
+                seen_secondary.add(secondary_officer_key)
+
+                secondary_appointments = get_officer_appointments(co_id, api_key)
+                for co_appt in secondary_appointments:
+                    co_company = co_appt.get("appointed_to", {})
+                    co_company_number = co_company.get("company_number", "")
+                    co_company_name = co_company.get("company_name", co_appt.get("name", "Unknown"))
+                    co_appt_role = co_appt.get("officer_role", "")
+                    if not co_company_number:
+                        continue
+
+                    secondary_company_key = _company_key(co_company_number)
+                    is_new_secondary_company = _upsert_node(
+                        G,
+                        node_meta,
+                        secondary_company_key,
+                        co_company_name,
+                        "company_secondary",
+                        level=3,
+                        company_number=co_company_number,
+                    )
+                    if is_new_secondary_company:
+                        print(f"        Company: {co_company_name} ({co_company_number})")
+
+                    _merge_edge(
+                        G,
+                        secondary_officer_key,
+                        secondary_company_key,
+                        "appointment_secondary_expanded",
+                        role=co_appt_role,
+                        company_number=co_company_number,
+                    )
+                    officer_to_companies.setdefault(secondary_officer_key, set()).add(secondary_company_key)
+                    company_to_officers.setdefault(secondary_company_key, set()).add(secondary_officer_key)
+
+                    tertiary_officers = get_company_officers(co_company_number, api_key)
+                    for tertiary in tertiary_officers:
+                        tertiary_name = tertiary.get("name", "Unknown")
+                        tertiary_link = tertiary.get("links", {}).get("officer", {}).get("appointments", "")
+                        tertiary_role = tertiary.get("officer_role", "")
+                        tertiary_id = _extract_officer_id_from_link(tertiary_link)
+                        if not tertiary_id:
+                            continue
+
+                        tertiary_officer_key = _officer_key(tertiary_id)
+                        _upsert_node(
+                            G,
+                            node_meta,
+                            tertiary_officer_key,
+                            tertiary_name,
+                            "person_tertiary",
+                            level=4,
+                        )
+                        _merge_edge(
+                            G,
+                            tertiary_officer_key,
+                            secondary_company_key,
+                            "appointment_tertiary",
+                            role=tertiary_role,
+                            company_number=co_company_number,
+                        )
+
+                        company_to_officers.setdefault(secondary_company_key, set()).add(tertiary_officer_key)
+                        officer_to_companies.setdefault(tertiary_officer_key, set()).add(secondary_company_key)
+
+                        if tertiary_officer_key != secondary_officer_key:
+                            _merge_edge(
+                                G,
+                                tertiary_officer_key,
+                                secondary_officer_key,
+                                "co_officer",
+                                company_number=co_company_number,
+                            )
+
+    for company_key, officers in company_to_officers.items():
+        company_number = node_meta.get(company_key, {}).get("company_number", "")
+        for officer_a, officer_b in combinations(sorted(officers), 2):
+            _merge_edge(
+                G,
+                officer_a,
+                officer_b,
+                "shared_company",
+                company_number=company_number,
+            )
+
+    for officer_key, companies in officer_to_companies.items():
+        for company_a, company_b in combinations(sorted(companies), 2):
+            _merge_edge(
+                G,
+                company_a,
+                company_b,
+                "shared_officer",
+                company_number=node_meta.get(officer_key, {}).get("label", ""),
+            )
+
+    return G, node_meta
+
+
 # ---------------------------------------------------------------------------
 # Network building
 # ---------------------------------------------------------------------------
 
 def build_network(search_name, api_key, max_results=5):
     """
-    Build a two-level network graph:
+    Build a layered network graph:
 
     Level 0 – The searched person(s)
     Level 1 – Companies associated with the searched person(s)
@@ -166,119 +444,26 @@ def build_network(search_name, api_key, max_results=5):
 
     Returns a networkx.Graph and a dict of node metadata.
     """
-    G = nx.Graph()
-    node_meta = {}  # node_id -> {label, type, ...}
-    seen_officers = set()
-    seen_companies = set()
-
     # ---- Level 0: Search for the person ----
     print(f"Searching for officers matching '{search_name}' …")
     officers = search_officers(search_name, api_key, max_results=max_results)
 
     if not officers:
         print("No officers found for that name.")
-        return G, node_meta
+        return nx.Graph(), {}
 
-    # Take the top result(s)
+    seed_officers = []
     for officer in officers:
         officer_name = officer.get("title") or officer.get("name", "Unknown")
-        officer_id = officer.get("links", {}).get("self", "")
-        if not officer_id:
-            continue
-        # Extract the officer ID from the self link (e.g. /officers/abc123)
-        officer_id = officer_id.rstrip("/appointments").rstrip("/")
-        officer_key = f"officer:{officer_id}"
+        self_link = officer.get("links", {}).get("self", "")
+        officer_id = _extract_officer_id_from_link(self_link)
+        if officer_id:
+            seed_officers.append((officer_id, officer_name))
 
-        if officer_key in seen_officers:
-            continue
-        seen_officers.add(officer_key)
+    if not seed_officers:
+        return nx.Graph(), {}
 
-        G.add_node(officer_key)
-        node_meta[officer_key] = {
-            "label": officer_name,
-            "type": "person_primary",
-        }
-        print(f"  Found officer: {officer_name}")
-
-        # ---- Level 1: Get companies for this officer ----
-        appointments = get_officer_appointments(
-            officer_id.split("/officers/")[-1], api_key
-        )
-        for appt in appointments:
-            company = appt.get("appointed_to", {})
-            company_number = company.get("company_number", "")
-            company_name = company.get("company_name", appt.get("name", "Unknown"))
-            officer_role = appt.get("officer_role", "")
-            if not company_number:
-                continue
-
-            company_key = f"company:{company_number}"
-            if company_key not in seen_companies:
-                seen_companies.add(company_key)
-                G.add_node(company_key)
-                node_meta[company_key] = {
-                    "label": company_name,
-                    "type": "company",
-                    "company_number": company_number,
-                }
-                print(f"    Company: {company_name} ({company_number})")
-
-            G.add_edge(officer_key, company_key, role=officer_role)
-
-            # ---- Level 2: Get other officers of this company ----
-            co_officers = get_company_officers(company_number, api_key)
-            for co in co_officers:
-                co_name = co.get("name", "Unknown")
-                co_link = co.get("links", {}).get("officer", {}).get("appointments", "")
-                co_role = co.get("officer_role", "")
-                # Extract officer id from link like /officers/{id}/appointments
-                co_id = ""
-                if "/officers/" in co_link:
-                    parts = co_link.split("/officers/")
-                    if len(parts) > 1:
-                        co_id = parts[1].split("/")[0]
-                if not co_id:
-                    continue
-
-                co_officer_key = f"officer:/officers/{co_id}"
-                if co_officer_key not in seen_officers:
-                    seen_officers.add(co_officer_key)
-                    G.add_node(co_officer_key)
-                    node_meta[co_officer_key] = {
-                        "label": co_name,
-                        "type": "person_secondary",
-                    }
-                    print(f"      Officer: {co_name}")
-
-                    # ---- Level 3: Companies for the secondary officer ----
-                    co_appointments = get_officer_appointments(co_id, api_key)
-                    for co_appt in co_appointments:
-                        co_company = co_appt.get("appointed_to", {})
-                        co_company_number = co_company.get("company_number", "")
-                        co_company_name = co_company.get("company_name",
-                                                         co_appt.get("name", "Unknown"))
-                        co_appt_role = co_appt.get("officer_role", "")
-                        if not co_company_number:
-                            continue
-
-                        co_company_key = f"company:{co_company_number}"
-                        if co_company_key not in seen_companies:
-                            seen_companies.add(co_company_key)
-                            G.add_node(co_company_key)
-                            node_meta[co_company_key] = {
-                                "label": co_company_name,
-                                "type": "company",
-                                "company_number": co_company_number,
-                            }
-                            print(f"        Company: {co_company_name} ({co_company_number})")
-
-                        G.add_edge(co_officer_key, co_company_key, role=co_appt_role)
-
-                # Always add edge from this co-officer to the company
-                if G.has_node(co_officer_key):
-                    G.add_edge(co_officer_key, company_key, role=co_role)
-
-    return G, node_meta
+    return _expand_network_from_seed_officers(seed_officers, api_key)
 
 
 def build_network_from_officer_id(officer_id, api_key, max_results=20):
@@ -287,103 +472,20 @@ def build_network_from_officer_id(officer_id, api_key, max_results=20):
 
     Returns a networkx.Graph and a dict of node metadata.
     """
-    G = nx.Graph()
-    node_meta = {}
-    seen_officers = set()
-    seen_companies = set()
-
     cleaned_id = extract_officer_id(officer_id)
     if not cleaned_id:
         print("No valid officer ID supplied.")
-        return G, node_meta
+        return nx.Graph(), {}
 
     print(f"Building network for officer ID '{cleaned_id}' …")
     appointments = get_officer_appointments(cleaned_id, api_key, max_results=max_results)
     if not appointments:
         print("No appointments found for that officer ID.")
-        return G, node_meta
+        return nx.Graph(), {}
 
     officer_name = appointments[0].get("name", f"Officer {cleaned_id}")
-    officer_key = f"officer:/officers/{cleaned_id}"
-    seen_officers.add(officer_key)
-    G.add_node(officer_key)
-    node_meta[officer_key] = {
-        "label": officer_name,
-        "type": "person_primary",
-    }
-    print(f"  Found officer: {officer_name}")
 
-    for appt in appointments:
-        company = appt.get("appointed_to", {})
-        company_number = company.get("company_number", "")
-        company_name = company.get("company_name", appt.get("name", "Unknown"))
-        officer_role = appt.get("officer_role", "")
-        if not company_number:
-            continue
-
-        company_key = f"company:{company_number}"
-        if company_key not in seen_companies:
-            seen_companies.add(company_key)
-            G.add_node(company_key)
-            node_meta[company_key] = {
-                "label": company_name,
-                "type": "company",
-                "company_number": company_number,
-            }
-            print(f"    Company: {company_name} ({company_number})")
-
-        G.add_edge(officer_key, company_key, role=officer_role)
-
-        co_officers = get_company_officers(company_number, api_key)
-        for co in co_officers:
-            co_name = co.get("name", "Unknown")
-            co_link = co.get("links", {}).get("officer", {}).get("appointments", "")
-            co_role = co.get("officer_role", "")
-            co_id = ""
-            if "/officers/" in co_link:
-                parts = co_link.split("/officers/")
-                if len(parts) > 1:
-                    co_id = parts[1].split("/")[0]
-            if not co_id:
-                continue
-
-            co_officer_key = f"officer:/officers/{co_id}"
-            if co_officer_key not in seen_officers:
-                seen_officers.add(co_officer_key)
-                G.add_node(co_officer_key)
-                node_meta[co_officer_key] = {
-                    "label": co_name,
-                    "type": "person_secondary",
-                }
-                print(f"      Officer: {co_name}")
-
-                co_appointments = get_officer_appointments(co_id, api_key)
-                for co_appt in co_appointments:
-                    co_company = co_appt.get("appointed_to", {})
-                    co_company_number = co_company.get("company_number", "")
-                    co_company_name = co_company.get("company_name",
-                                                     co_appt.get("name", "Unknown"))
-                    co_appt_role = co_appt.get("officer_role", "")
-                    if not co_company_number:
-                        continue
-
-                    co_company_key = f"company:{co_company_number}"
-                    if co_company_key not in seen_companies:
-                        seen_companies.add(co_company_key)
-                        G.add_node(co_company_key)
-                        node_meta[co_company_key] = {
-                            "label": co_company_name,
-                            "type": "company",
-                            "company_number": co_company_number,
-                        }
-                        print(f"        Company: {co_company_name} ({co_company_number})")
-
-                    G.add_edge(co_officer_key, co_company_key, role=co_appt_role)
-
-            if G.has_node(co_officer_key):
-                G.add_edge(co_officer_key, company_key, role=co_role)
-
-    return G, node_meta
+    return _expand_network_from_seed_officers([(cleaned_id, officer_name)], api_key)
 
 
 # ---------------------------------------------------------------------------
@@ -393,19 +495,38 @@ def build_network_from_officer_id(officer_id, api_key, max_results=20):
 COLOURS = {
     "person_primary": "#e74c3c",   # red – searched person
     "person_secondary": "#3498db", # blue – associated person
-    "company": "#2ecc71",          # green – company
+    "person_tertiary": "#95a5a6",  # grey – extended network person
+    "company_primary": "#2ecc71",  # green – first layer company
+    "company_secondary": "#27ae60",# darker green – second layer company
+    "company_tertiary": "#16a085", # teal – third layer company
 }
 
 SIZES = {
     "person_primary": 30,
     "person_secondary": 20,
-    "company": 25,
+    "person_tertiary": 14,
+    "company_primary": 25,
+    "company_secondary": 21,
+    "company_tertiary": 18,
 }
 
 SHAPES = {
     "person_primary": "dot",
     "person_secondary": "dot",
-    "company": "square",
+    "person_tertiary": "dot",
+    "company_primary": "square",
+    "company_secondary": "square",
+    "company_tertiary": "square",
+}
+
+EDGE_STYLES = {
+    "appointment_primary": {"color": "#f1c40f", "width": 3, "dashes": False},
+    "appointment_secondary": {"color": "#1abc9c", "width": 2, "dashes": False},
+    "appointment_secondary_expanded": {"color": "#16a085", "width": 2, "dashes": False},
+    "appointment_tertiary": {"color": "#7f8c8d", "width": 1, "dashes": False},
+    "co_officer": {"color": "#95a5a6", "width": 1, "dashes": True},
+    "shared_company": {"color": "#bdc3c7", "width": 1, "dashes": True},
+    "shared_officer": {"color": "#e67e22", "width": 2, "dashes": True},
 }
 
 
@@ -423,9 +544,9 @@ def visualise(G, node_meta, output_file="network.html"):
     for node_id in G.nodes:
         meta = node_meta.get(node_id, {})
         label = meta.get("label", node_id)
-        ntype = meta.get("type", "company")
+        ntype = meta.get("type", "company_primary")
         title = label
-        if ntype == "company":
+        if ntype.startswith("company"):
             title = f"{label}\n({meta.get('company_number', '')})"
         net.add_node(
             node_id,
@@ -434,11 +555,33 @@ def visualise(G, node_meta, output_file="network.html"):
             color=COLOURS.get(ntype, "#aaaaaa"),
             size=SIZES.get(ntype, 20),
             shape=SHAPES.get(ntype, "dot"),
+            level=meta.get("level", 0),
         )
 
     for u, v, data in G.edges(data=True):
-        role = data.get("role", "")
-        net.add_edge(u, v, title=role)
+        edge_types = data.get("edge_types", [])
+        roles = data.get("roles", [])
+        shared_companies = data.get("shared_companies", [])
+
+        primary_type = edge_types[0] if edge_types else "shared_company"
+        style = EDGE_STYLES.get(primary_type, {"color": "#888888", "width": 1, "dashes": False})
+
+        title_parts = []
+        if edge_types:
+            title_parts.append(f"Types: {', '.join(edge_types)}")
+        if roles:
+            title_parts.append(f"Roles: {', '.join(roles)}")
+        if shared_companies:
+            title_parts.append(f"Shared: {', '.join(shared_companies)}")
+
+        net.add_edge(
+            u,
+            v,
+            title="\n".join(title_parts),
+            color=style["color"],
+            width=style["width"],
+            dashes=style["dashes"],
+        )
 
     net.write_html(output_file)
     print(f"\nNetwork map saved to {output_file}")
@@ -456,7 +599,9 @@ def export_edges_csv(G, node_meta, output_file):
             "target_id",
             "target_label",
             "target_type",
-            "role",
+            "edge_types",
+            "roles",
+            "shared_context",
         ])
         for source, target, data in G.edges(data=True):
             source_meta = node_meta.get(source, {})
@@ -468,7 +613,9 @@ def export_edges_csv(G, node_meta, output_file):
                 target,
                 target_meta.get("label", target),
                 target_meta.get("type", ""),
-                data.get("role", ""),
+                ";".join(data.get("edge_types", [])),
+                ";".join(data.get("roles", [])),
+                ";".join(data.get("shared_companies", [])),
             ])
 
     print(f"CSV edge list saved to {output_file}")
