@@ -1,97 +1,64 @@
-# Companies House Network Mapper
+# Companies House lookup
 
-A Python script that uses the [Companies House API](https://developer.company-information.service.gov.uk/) to build an interactive network map showing the relationships between people and companies.
+The [public website](https://danthornendr.github.io/webscrape/) opens name
+searches and company profiles directly on the official register. No sign-in
+or API key is needed for that route. For a formatted API report, repository
+contributors can use the separate **Run workflow** form below.
 
-## How It Works
+## Website deployment
 
-1. You provide a person's name, an officer ID, or an officer URL as input.
-2. The script searches the Companies House officer database for matching names.
-3. For each match it retrieves the companies they are appointed to.
-4. For each company it retrieves the other officers.
-5. For each of those officers it retrieves their other company appointments.
-6. The result is rendered as an interactive HTML network graph.
+In **Settings → Pages**, select **GitHub Actions** as the source. After checks
+pass on `main`, the website workflow publishes only `site/`. No API credentials
+or search results are included in the deployment.
 
-### Node Types
+## Set up API reports
 
-| Colour | Shape  | Meaning                       |
-|--------|--------|-------------------------------|
-| Red    | Circle | Searched person               |
-| Blue   | Circle | Associated person (secondary) |
-| Green  | Square | Company                       |
+1. Get a REST API key from the [Companies House Developer Hub](https://developer.company-information.service.gov.uk/).
+2. In the repository, open **Settings → Secrets and variables → Actions → New repository secret**.
+   Name it `COMPANIES_HOUSE_API_KEY` and paste the key as its value.
+3. Enable Actions and merge `.github/workflows/company-lookup.yml` and the Python files
+   into the default branch. Reports work independently of Pages.
 
-## Setup
+## Look up a company
 
-### 1. Install Dependencies
+1. Open **Actions → Company lookup → Run workflow** and select the default branch.
+2. Choose **Company name** for up to ten matches, or **Company number** for a
+   registered profile, address, SIC codes, register link and up to 20 officers.
+3. Enter the details in the empty field and click **Run workflow**.
+4. Open the new run and scroll to **Summary**. To inspect a particular match,
+   copy its number and run the form again by number. If the run fails, open
+   the failed step for the error message.
 
-```bash
-pip install -r requirements.txt
-```
+**Access and privacy:** Running the form requires repository write access.
+Inputs and results may be visible to anyone who can read the run, including
+the public in public repositories. Use a private repository for private searches.
+Never enter the API key in the search form.
 
-### 2. Set Your API Key
+## Local use
 
-Get a free API key from the [Companies House Developer Hub](https://developer.company-information.service.gov.uk/).
+With Python 3.12, install the dependencies and copy the configuration template:
 
-**Option A – Environment variable:**
-
-```bash
-export COMPANIES_HOUSE_API_KEY="your_api_key_here"
-```
-
-**Option B – `.env` file:**
-
-Copy the example and fill in your key:
-
-```bash
+```sh
+python -m pip install -r requirements.txt
 cp .env.example .env
-# Edit .env and replace your_api_key_here with your real key
 ```
 
-> **Note:** Never commit your `.env` file. It is already listed in `.gitignore`.
+Set `COMPANIES_HOUSE_API_KEY` in the ignored `.env` file or in your environment.
+To print the same report locally:
 
-## Usage
-
-```bash
-python companies_house_network.py John Smith
+```sh
+read -r -p 'Company name: ' query
+SEARCH_BY='Company name' COMPANY_QUERY="$query" python company_lookup.py
 ```
 
-### Options
+Run `python -m unittest` for offline tests.
 
-| Flag            | Description                                  | Default         |
-|-----------------|----------------------------------------------|-----------------|
-| `--officer-id`  | Search directly from an officer ID or URL    | Not set         |
-| `-i`, `--interactive` | Prompt for input in guided mode       | `False`         |
-| `-o`, `--output`| Output HTML file path                        | `network.html`  |
-| `-r`, `--results`| Max number of initial search results to use | `5`             |
-| `--csv`         | Optional CSV edge-list output file           | Not set         |
+### Officer network mapper
 
-### Examples
+Run `python companies_house_network.py --interactive` and enter a person's name,
+officer ID or officer URL. The mapper follows appointments to companies, their
+other officers and those officers' appointments. Open `network.html` in a browser
+to explore the graph. Hover for details or drag nodes to rearrange them.
 
-```bash
-# Basic search
-python companies_house_network.py Jane Doe
-
-# Search by officer ID
-python companies_house_network.py DpBAo5ebPjnVNnAy1li4iCqVRK0
-
-# Search by full officer URL
-python companies_house_network.py https://find-and-update.company-information.service.gov.uk/officers/DpBAo5ebPjnVNnAy1li4iCqVRK0/appointments
-
-# Force officer mode explicitly
-python companies_house_network.py --officer-id DpBAo5ebPjnVNnAy1li4iCqVRK0
-
-# Guided mode
-python companies_house_network.py --interactive
-
-# Save to a custom file
-python companies_house_network.py Jane Doe -o jane_network.html
-
-# Also export relationships to CSV
-python companies_house_network.py Jane Doe --csv jane_network.csv
-
-# Limit to top 3 search results
-python companies_house_network.py Jane Doe -r 3
-```
-
-## Output
-
-The script produces an interactive HTML file (`network.html` by default) that you can open in any web browser. Hover over nodes to see details; drag nodes to rearrange the layout.
+Use `--officer-id` to force ID mode, `-r` to limit initial matches (default 5),
+`-o` to change the HTML filename and `--csv` to save an edge list.
