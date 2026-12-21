@@ -9,9 +9,7 @@ map showing:
   - Companies those officers are associated with
 
 Usage:
-    python companies_house_network.py John Smith
-    python companies_house_network.py DpBAo5ebPjnVNnAy1li4iCqVRK0
-    python companies_house_network.py https://find-and-update.company-information.service.gov.uk/officers/DpBAo5ebPjnVNnAy1li4iCqVRK0/appointments
+    python companies_house_network.py --interactive
 
 The API key must be provided via the COMPANIES_HOUSE_API_KEY environment
 variable or in a .env file in the same directory.
@@ -19,7 +17,6 @@ variable or in a .env file in the same directory.
 @author: Dan Thorne
 """
 
-import os
 import sys
 import time
 import re
@@ -27,47 +24,10 @@ import csv
 import argparse
 from itertools import combinations
 import requests
-from requests.auth import HTTPBasicAuth
 import networkx as nx
 from pyvis.network import Network
 
-
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
-API_BASE_URL = "https://api.company-information.service.gov.uk"
-
-# Rate-limiting: Companies House allows 600 requests per 5 minutes.
-REQUEST_DELAY = 0.5  # seconds between requests
-
-
-def _normalise_api_key(value):
-    """Strip whitespace and optional wrapping quotes from API keys."""
-    return value.strip().strip('"').strip("'")
-
-
-def load_api_key():
-    """Load the API key from environment or a .env file."""
-    key = os.environ.get("COMPANIES_HOUSE_API_KEY")
-    if key:
-        return _normalise_api_key(key)
-
-    # Try loading from a .env file in the script directory
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-    if os.path.exists(env_path):
-        with open(env_path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    if k.strip() == "COMPANIES_HOUSE_API_KEY":
-                        return _normalise_api_key(v)
-
-    print("Error: COMPANIES_HOUSE_API_KEY not set.")
-    print("Set it as an environment variable or create a .env file.")
-    print("See .env.example for the expected format.")
-    sys.exit(1)
+from companies_house_api import API_BASE_URL, load_api_key, request
 
 
 def extract_officer_id(value):
@@ -104,16 +64,14 @@ def looks_like_officer_input(value):
 def _get(endpoint, api_key, params=None):
     """Make an authenticated GET request to the Companies House API."""
     url = f"{API_BASE_URL}{endpoint}"
-    auth = HTTPBasicAuth(api_key, "")
     try:
-        resp = requests.get(url, auth=auth, params=params, timeout=30)
+        resp = request(endpoint, api_key, params)
     except requests.exceptions.ConnectionError:
         print(f"  Connection error reaching {url}")
         return None
     except requests.exceptions.Timeout:
         print(f"  Request timed out for {url}")
         return None
-    time.sleep(REQUEST_DELAY)
     if resp.status_code == 200:
         return resp.json()
     if resp.status_code == 429:

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UK company lookup</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="lookup.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="M4 31h28M7 31V6h15v25M22 14h7v17M11 12h7m-7 6h7m-7 6h7"/>
+      </svg>
+      UK company lookup
+    </header>
+    <h1>Find a company</h1>
+    <p>Search the Companies House register for company details, officers and filing history.</p>
+    <form action="https://find-and-update.company-information.service.gov.uk/search/companies" method="get">
+      <fieldset>
+        <legend>Search by</legend>
+        <label><input type="radio" name="mode" value="name" checked> Company name</label>
+        <label><input type="radio" name="mode" value="number"> Company number</label>
+      </fieldset>
+      <label id="prompt" for="query">Registered company name</label>
+      <div>
+        <input id="query" name="q" type="search" maxlength="200" required autocomplete="off">
+        <button>Search <span aria-hidden="true">&rarr;</span></button>
+      </div>
+      <small>Results open on the official Companies House website.</small>
+    </form>
+    <footer>
+      <strong>Repository team</strong>
+      <p>For an API report, <a href="https://github.com/danThorneNDR/webscrape/actions/workflows/company-lookup.yml">open Company lookup in Actions</a> and select <b>Run workflow</b>. Reports are public.</p>
+    </footer>
+  </main>
+</body>
+</html>
